@@ -1,0 +1,271 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// =============================================================================
+// IDENTITY LAYER
+//
+// Internal IDs are the source of truth. The rest of the app MUST depend only
+// on users.id / organizations.id — never on provider-specific IDs.
+//
+// Provider IDs (Clerk, Auth0, etc.) are stored exclusively in user_identities.
+// This makes provider swaps feasible: add a new adapter, run identity migration,
+// done. Sessions can't migrate — a provider swap implies re-login for all users.
+// Password hashes can't be exported from most providers — design for password
+// reset on migration.
+//
+// We don't key anything by email because emails change. Email is used ONLY for
+// initial identity linking (verified emails only, to prevent account takeover).
+// =============================================================================
+
+// ---------------------------------------------------------------------------
+// User — internal identity, provider-agnostic
+// ---------------------------------------------------------------------------
+model User {
+  id               String   @id @default(uuid()) @db.Uuid
+  primaryEmail     String?  @map("primary_email")
+  stripeCustomerId String?  @unique @map("stripe_customer_id")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  identities    UserIdentity[]
+  memberships   Membership[]
+  subscriptions Subscription[]
+  auditLogs     AuditLog[]
+  documents     Document[] @relation("CreatedByUser")
+
+  @@map("users")
+}
+
+// ---------------------------------------------------------------------------
+// UserIdentity — links an external auth provider to an internal user
+// One user can have multiple identities (e.g. Clerk + Google).
+// ---------------------------------------------------------------------------
+model UserIdentity {
+  id              String           @id @default(uuid()) @db.Uuid
+  userId          String           @map("user_id") @db.Uuid
+  provider        IdentityProvider
+  providerUserId  String           @map("provider_user_id")
+  providerEmail   String?          @map("provider_email")
+  emailVerified   Boolean          @default(false) @map("email_verified")
+  createdAt       DateTime         @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerUserId])
+  @@index([userId])
+  @@map("user_identities")
+}
+
+enum IdentityProvider {
+  CLERK
+  AUTH0
+  COGNITO
+  GOOGLE
+  CUSTOM
+}
+
+// ---------------------------------------------------------------------------
+// Organization — multi-tenant org/team support
+// ---------------------------------------------------------------------------
+model Organization {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  memberships Membership[]
+
+  @@map("organizations")
+}
+
+// ---------------------------------------------------------------------------
+// Membership — user <-> org relationship with role
+// ---------------------------------------------------------------------------
+model Membership {
+  id        String         @id @default(uuid()) @db.Uuid
+  userId    String         @map("user_id") @db.Uuid
+  orgId     String         @map("org_id") @db.Uuid
+  role      MembershipRole @default(MEMBER)
+  createdAt DateTime       @default(now()) @map("created_at")
+
+  user User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  org  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, orgId])
+  @@index([orgId])
+  @@map("memberships")
+}
+
+enum MembershipRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+// ---------------------------------------------------------------------------
+// Entitlement — polymorphic scope (user OR org), driven by Stripe webhooks
+//
+// scope_type + scope_id is a polymorphic FK: scope_id points to users.id when
+// scope_type = USER, or organizations.id when scope_type = ORG.
+// Prisma can't enforce polymorphic FKs at the schema level — enforce in code.
+// ---------------------------------------------------------------------------
+model Entitlement {
+  id         String            @id @default(uuid()) @db.Uuid
+  scopeType  ScopeType         @map("scope_type")
+  scopeId    String            @map("scope_id") @db.Uuid
+  tier       EntitlementTier   @default(FREE)
+  status     EntitlementStatus @default(ACTIVE)
+  periodEnd  DateTime?         @map("period_end")
+  limitsJson Json              @default("{}") @map("limits_json")
+  createdAt  DateTime          @default(now()) @map("created_at")
+  updatedAt  DateTime          @updatedAt @map("updated_at")
+
+  @@unique([scopeType, scopeId])
+  @@map("entitlements")
+}
+
+enum ScopeType {
+  USER
+  ORG
+}
+
+enum EntitlementTier {
+  FREE
+  PRO
+}
+
+enum EntitlementStatus {
+  ACTIVE
+  TRIALING
+  PAST_DUE
+  CANCELED
+}
+
+// ---------------------------------------------------------------------------
+// Subscription — Stripe subscription mirror (webhook is source of truth)
+// ---------------------------------------------------------------------------
+model Subscription {
+  id                   String             @id @default(uuid()) @db.Uuid
+  userId               String             @unique @map("user_id") @db.Uuid
+  stripeSubscriptionId String             @unique @map("stripe_subscription_id")
+  stripePriceId        String             @map("stripe_price_id")
+  status               SubscriptionStatus
+  currentPeriodStart   DateTime           @map("current_period_start")
+  currentPeriodEnd     DateTime           @map("current_period_end")
+  cancelAtPeriodEnd    Boolean            @default(false) @map("cancel_at_period_end")
+  createdAt            DateTime           @default(now()) @map("created_at")
+  updatedAt            DateTime           @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@map("subscriptions")
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  TRIALING
+  PAST_DUE
+  CANCELED
+  UNPAID
+  INCOMPLETE
+  INCOMPLETE_EXPIRED
+  PAUSED
+}
+
+// ---------------------------------------------------------------------------
+// Document — scoped to user OR org. Placeholder for future upload pipeline.
+//
+// All queries MUST filter by (scope_type, scope_id) derived from AuthContext.
+// created_by_user_id tracks which human created it, for audit.
+// ---------------------------------------------------------------------------
+model Document {
+  id              String         @id @default(uuid()) @db.Uuid
+  scopeType       ScopeType      @map("scope_type")
+  scopeId         String         @map("scope_id") @db.Uuid
+  createdByUserId String         @map("created_by_user_id") @db.Uuid
+  title           String?
+  status          DocumentStatus @default(PENDING)
+  pageCount       Int?           @map("page_count")
+  usageRecordedAt DateTime?      @map("usage_recorded_at")
+  createdAt       DateTime       @default(now()) @map("created_at")
+
+  createdBy User @relation("CreatedByUser", fields: [createdByUserId], references: [id])
+
+  @@index([scopeType, scopeId])
+  @@index([createdByUserId])
+  @@map("documents")
+}
+
+enum DocumentStatus {
+  PENDING
+  UPLOADING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+// ---------------------------------------------------------------------------
+// UsageLedger — append-only metering for usage-based limits
+//
+// Each row is a single usage event. Aggregated via SUM queries per scope +
+// metric + time window. Never mutate rows — append only.
+//
+// Indexes support the primary query pattern:
+//   SELECT SUM(amount) WHERE scope_type=? AND scope_id=? AND metric=? AND occurred_at >= ?
+// ---------------------------------------------------------------------------
+model UsageLedger {
+  id           String      @id @default(uuid()) @db.Uuid
+  scopeType    ScopeType   @map("scope_type")
+  scopeId      String      @map("scope_id") @db.Uuid
+  metric       UsageMetric
+  amount       Int
+  occurredAt   DateTime    @default(now()) @map("occurred_at")
+  refType      String?     @map("ref_type")
+  refId        String?     @map("ref_id") @db.Uuid
+  metadataJson Json?       @map("metadata_json")
+
+  @@index([scopeType, scopeId, metric, occurredAt])
+  @@map("usage_ledger")
+}
+
+enum UsageMetric {
+  PDFS_PROCESSED
+  PAGES_PROCESSED
+  TOKENS_USED
+}
+
+// ---------------------------------------------------------------------------
+// AuditLog — append-only event log for security-sensitive actions
+// ---------------------------------------------------------------------------
+model AuditLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  action    String
+  metadata  Json     @default("{}") @map("metadata")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([action])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ---------------------------------------------------------------------------
+// ProcessedWebhookEvent — idempotency guard for Stripe webhooks
+// ---------------------------------------------------------------------------
+model ProcessedWebhookEvent {
+  id            String   @id @default(uuid()) @db.Uuid
+  stripeEventId String   @unique @map("stripe_event_id")
+  eventType     String   @map("event_type")
+  processedAt   DateTime @default(now()) @map("processed_at")
+
+  @@map("processed_webhook_events")
+}
