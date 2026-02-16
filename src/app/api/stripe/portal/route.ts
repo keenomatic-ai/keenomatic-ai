@@ -21,8 +21,8 @@ export async function POST(req: NextRequest) {
       throw badRequest("No billing account found. Please subscribe first.");
     }
 
-    const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
-    let returnUrl = `${appUrl}/billing`;
+    const origin = req.headers.get("origin") || req.nextUrl.origin;
+    let returnUrl = `${origin}/billing`;
 
     try {
       const body = await req.json();
